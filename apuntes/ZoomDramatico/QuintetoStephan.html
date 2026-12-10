@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="es">
+
+<head>
+    <title>Viaje astronómico - Aladin Lite</title>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <script type="text/javascript" src="https://aladin.cds.unistra.fr/AladinLite/api/v3/latest/aladin.js" charset="utf-8"></script>
+    <script src="https://code.jquery.com/jquery-3.6.0.min.js"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        html, body { width: 100%; height: 100%; overflow: hidden; background: #000; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+        #aladin-lite-div { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; z-index: 1; }
+
+        .loading-indicator {
+            display: none; position: fixed; bottom: 40px; left: 50%; transform: translateX(-50%);
+            z-index: 1000; background: rgba(0, 0, 0, 0.8); backdrop-filter: blur(10px);
+            color: white; padding: 12px 24px; border-radius: 30px; font-size: 14px;
+            border: 1px solid rgba(255, 255, 255, 0.1); pointer-events: none; font-weight: 500;
+        }
+        .loading-indicator.active { display: block; animation: pulseGlow 1.5s ease-in-out infinite; }
+        @keyframes pulseGlow { 0%, 100% { box-shadow: 0 8px 32px rgba(0,0,0,0.4); } 50% { box-shadow: 0 8px 32px rgba(100, 180, 255, 0.2); } }
+
+        .controls {
+            position: fixed; bottom: 20px; right: 20px; z-index: 100;
+            display: flex; gap: 10px;
+        }
+        .ctrl-btn {
+            background: rgba(255, 255, 255, 0.1); backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.15); color: #fff; padding: 10px 16px;
+            border-radius: 30px; font-size: 12px; cursor: pointer; transition: all 0.3s ease;
+        }
+        .ctrl-btn:hover { background: rgba(255, 255, 255, 0.2); transform: scale(1.05); }
+        .ctrl-btn:disabled { opacity: 0.35; cursor: not-allowed; transform: none; }
+
+        .aladin-controls, .aladin-goto-control, .aladin-layers-control, .aladin-simbad-control, .aladin-frame { display: none !important; }
+    </style>
+</head>
+<body>
+
+    <div id="aladin-lite-div"></div>
+
+    <script>
+        $(document).ready(function() {
+
+            // ============================================================
+            //  CONFIGURACIÓN GENERAL — EDITA AQUÍ PARA REUTILIZAR
+            // ============================================================
+            const CONFIG = {
+                // Coordenadas (acepta "grados grados" o "hh mm ss.s +dd mm ss")
+                startCoord: "186.65 -63.10",          // Cruz del Sur
+                endCoord:   "338.9896 +33.96",   // Quinteto de Stephan
+
+                // Campos de visión (grados)
+                startFov: 120,        // FOV inicial en el punto de partida
+                transitFov: 55,      // FOV intermedio durante el desplazamiento
+                endFov: 0.08,        // FOV final sobre el objetivo
+
+                // Duraciones (ms) — se aplican factor móvil automáticamente
+                forwardTravelDuration: 8000,   // Fase 1 ida: desplazamiento
+                forwardZoomDuration:   6000,   // Fase 2 ida: zoom final
+                backZoomDuration:      6000,   // Fase 1 vuelta: zoom out
+                backTravelDuration:    8000,   // Fase 2 vuelta: desplazamiento
+
+                // Factor multiplicador de duraciones en móvil (>1 = más lento)
+                mobileFactor: 1.15,
+
+                // Surveys de Aladin Lite
+                startSurvey: "P/DSS2/color",   // Survey en el punto de partida
+                endSurvey:   "P/DSS2/color",   // Survey en el objetivo final
+                // Umbral de FOV para cambiar de survey (grados). null = sin cambio
+                surveySwitchFov: null,
+
+                // Textos mostrados al usuario
+                labels: {
+                    forwardTravel: "Viajando hacia el objetivo...",
+                    forwardZoom:   "Aproximando al objetivo...",
+                    forwardDone:   "Objetivo alcanzado",
+                    backZoom:      "Alejando del objetivo...",
+                    backTravel:    "Regresando al punto de partida...",
+                    backDone:      "De vuelta en el punto de partida"
+                },
+
+                // Auto-inicio al cargar
+                autoStart: true,
+                autoStartDelay: 1500
+            };
+            // ============================================================
+            //  FIN DE LA CONFIGURACIÓN
+            // ============================================================
+
+            const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+            const factor = isMobile ? CONFIG.mobileFactor : 1;
+
+            const startDeg = sexToDeg(CONFIG.startCoord);
+            const endDeg   = sexToDeg(CONFIG.endCoord);
+
+            let aladin;
+            let animInterval = null;
+            let isAnimating = false;
+
+            A.init.then(() => {
+                aladin = A.aladin('#aladin-lite-div', {
+                    survey: CONFIG.startSurvey,
+                    fov: CONFIG.startFov,
+                    target: startDeg,
+                    showControls: false,
+                    showGotoControl: false,
+                    showLayersControl: false,
+                    showFrame: false,
+                    showSimbadPointerControl: false,
+                    showObjectTooltip: false,
+                    fullScreen: true
+                });
+
+                if (CONFIG.autoStart) {
+                    setTimeout(goForward, CONFIG.autoStartDelay);
+                }
+            });
+
+            // ---------- Utilidades ----------
+            function showStatus(text) {
+                $('#loadingIndicator').text(text).addClass('active');
+            }
+            function hideStatus() {
+                $('#loadingIndicator').removeClass('active');
+            }
+            function easeInOutSine(t) {
+                return -(Math.cos(Math.PI * t) - 1) / 2;
+            }
+            function interpolateCoords(coord1, coord2, t) {
+                const [ra1, dec1] = coord1.split(' ').map(Number);
+                const [ra2, dec2] = coord2.split(' ').map(Number);
+                let raDiff = ra2 - ra1;
+                if (raDiff > 180) raDiff -= 360;
+                if (raDiff < -180) raDiff += 360;
+                const ra = ra1 + raDiff * t;
+                const dec = dec1 + (dec2 - dec1) * t;
+                return `${ra} ${dec}`;
+            }
+            // "hh mm ss.s +dd mm ss" → "grados grados" (si ya es decimal, lo deja)
+            function sexToDeg(coord) {
+                const parts = coord.trim().split(/\s+/);
+                if (parts.length === 2) return coord;
+                if (parts.length === 6) {
+                    const h = parseFloat(parts[0]);
+                    const m = parseFloat(parts[1]);
+                    const s = parseFloat(parts[2]);
+                    const d = parseFloat(parts[3]);
+                    const dm = parseFloat(parts[4]);
+                    const ds = parseFloat(parts[5]);
+                    const ra = (h + m / 60 + s / 3600) * 15;
+                    const sign = d < 0 ? -1 : 1;
+                    const dec = sign * (Math.abs(d) + dm / 60 + ds / 3600);
+                    return `${ra} ${dec}`;
+                }
+                return coord;
+            }
+            // Aplica cambio de survey si procede
+            function maybeSwitchSurvey(currentFov, direction) {
+                if (CONFIG.surveySwitchFov === null) return;
+                const target = direction === 'forward' ? CONFIG.endSurvey : CONFIG.startSurvey;
+                const threshold = CONFIG.surveySwitchFov;
+                const layer = aladin.getBaseImageLayer();
+                if (!layer) return;
+
+                const shouldSwitch = direction === 'forward'
+                    ? currentFov <= threshold
+                    : currentFov >= threshold;
+
+                if (shouldSwitch && layer.id !== target) {
+                    aladin.setImageSurvey(target);
+                }
+            }
+
+            // ---------- IDA ----------
+            function goForward() {
+                if (isAnimating) return;
+                isAnimating = true;
+                $('#btnBack').prop('disabled', false);
+
+                showStatus(CONFIG.labels.forwardTravel);
+
+                const travelDuration = CONFIG.forwardTravelDuration * factor;
+                const zoomDuration   = CONFIG.forwardZoomDuration * factor;
+                const travelStart    = Date.now();
+
+                if (animInterval) clearInterval(animInterval);
+
+                animInterval = setInterval(() => {
+                    const elapsed = Date.now() - travelStart;
+                    let progress = Math.min(elapsed / travelDuration, 1);
+                    let ease = easeInOutSine(progress);
+
+                    aladin.gotoObject(interpolateCoords(startDeg, endDeg, ease));
+                    const fov = CONFIG.startFov - (CONFIG.startFov - CONFIG.transitFov) * ease;
+                    aladin.setFov(fov);
+                    maybeSwitchSurvey(fov, 'forward');
+
+                    if (progress >= 1) {
+                        clearInterval(animInterval);
+                        animInterval = null;
+
+                        showStatus(CONFIG.labels.forwardZoom);
+                        const zoomStart = Date.now();
+
+                        animInterval = setInterval(() => {
+                            const elapsed2 = Date.now() - zoomStart;
+                            let progress2 = Math.min(elapsed2 / zoomDuration, 1);
+                            let ease2 = easeInOutSine(progress2);
+
+                            const fov2 = CONFIG.transitFov - (CONFIG.transitFov - CONFIG.endFov) * ease2;
+                            aladin.setFov(fov2);
+                            maybeSwitchSurvey(fov2, 'forward');
+
+                            if (progress2 >= 1) {
+                                clearInterval(animInterval);
+                                animInterval = null;
+                                isAnimating = false;
+                                aladin.gotoObject(endDeg);
+                                aladin.setFov(CONFIG.endFov);
+                                showStatus(CONFIG.labels.forwardDone);
+                                setTimeout(hideStatus, 3000);
+                            }
+                        }, 20);
+                    }
+                }, 20);
+            }
+
+            // ---------- VUELTA ----------
+            function goBack() {
+                if (isAnimating) return;
+                isAnimating = true;
+                $('#btnBack').prop('disabled', true);
+
+                showStatus(CONFIG.labels.backZoom);
+
+                const zoomDuration   = CONFIG.backZoomDuration * factor;
+                const travelDuration = CONFIG.backTravelDuration * factor;
+                const zoomStart      = Date.now();
+
+                if (animInterval) clearInterval(animInterval);
+
+                animInterval = setInterval(() => {
+                    const elapsed = Date.now() - zoomStart;
+                    let progress = Math.min(elapsed / zoomDuration, 1);
+                    let ease = easeInOutSine(progress);
+
+                    const fov = CONFIG.endFov + (CONFIG.transitFov - CONFIG.endFov) * ease;
+                    aladin.setFov(fov);
+                    maybeSwitchSurvey(fov, 'back');
+
+                    if (progress >= 1) {
+                        clearInterval(animInterval);
+                        animInterval = null;
+
+                        showStatus(CONFIG.labels.backTravel);
+                        const travelStart = Date.now();
+
+                        animInterval = setInterval(() => {
+                            const elapsed2 = Date.now() - travelStart;
+                            let progress2 = Math.min(elapsed2 / travelDuration, 1);
+                            let ease2 = easeInOutSine(progress2);
+
+                            aladin.gotoObject(interpolateCoords(endDeg, startDeg, ease2));
+                            const fov2 = CONFIG.transitFov + (CONFIG.startFov - CONFIG.transitFov) * ease2;
+                            aladin.setFov(fov2);
+                            maybeSwitchSurvey(fov2, 'back');
+
+                            if (progress2 >= 1) {
+                                clearInterval(animInterval);
+                                animInterval = null;
+                                isAnimating = false;
+
+                                aladin.gotoObject(startDeg);
+                                aladin.setFov(CONFIG.startFov);
+                                showStatus(CONFIG.labels.backDone);
+                                setTimeout(hideStatus, 3000);
+                            }
+                        }, 20);
+                    }
+                }, 20);
+            }
+
+            // ---------- Botones ----------
+            $('#btnForward').click(function() {
+                if (isAnimating) return;
+                aladin.setImageSurvey(CONFIG.startSurvey);
+                aladin.gotoObject(startDeg);
+                aladin.setFov(CONFIG.startFov);
+                hideStatus();
+                setTimeout(goForward, 500);
+            });
+
+            $('#btnBack').click(function() {
+                if (isAnimating) return;
+                goBack();
+            });
+
+            document.addEventListener('touchmove', function(e) {
+                e.preventDefault();
+            }, { passive: false });
+
+            setTimeout(function() {
+                $('.aladin-controls, .aladin-goto-control, .aladin-layers-control, .aladin-simbad-control, .aladin-frame').hide();
+            }, 100);
+        });
+    </script>
+
+    <div class="controls">
+        <button id="btnBack" class="ctrl-btn">◀ Volver</button>
+        <button id="btnForward" class="ctrl-btn">Reiniciar</button>
+    </div>
+    <div id="loadingIndicator" class="loading-indicator"></div>
+
+</body>
+</html>
